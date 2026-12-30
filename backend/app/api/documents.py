@@ -1,3 +1,4 @@
+
 import logging
 from pathlib import Path
 
@@ -7,7 +8,7 @@ from starlette.concurrency import run_in_threadpool
 from backend.app.db.database import SessionLocal
 from backend.app.repositories.document_repository import document_repository
 from backend.app.services.file_service import file_service
-from backend.app.services.document_service import document_service
+from backend.app.services.ingestion_service import ingestion_service
 
 
 logger = logging.getLogger(__name__)
@@ -18,8 +19,11 @@ router = APIRouter(
 )
 
 
-def persist_document(metadata: dict) -> str:
-    """Store document metadata in PostgreSQL."""
+def persist_document(
+    metadata: dict,
+    processed_document: dict,
+) -> tuple[str, int]:
+    """Persist document metadata, chunks and embeddings."""
 
     with SessionLocal() as db:
         try:
@@ -29,14 +33,20 @@ def persist_document(metadata: dict) -> str:
                 file_type=metadata["file_type"],
                 file_size=metadata["file_size"],
                 file_path=str(metadata["file_path"]),
-                status="extracted",
+                status="indexed",
             )
 
-            document_id = str(document.id)
+            document_id = document.id
+
+            total_chunks = ingestion_service.persist_chunks(
+                db=db,
+                document_id=document_id,
+                processed_document=processed_document,
+            )
 
             db.commit()
 
-            return document_id
+            return str(document_id), total_chunks
 
         except Exception:
             db.rollback()
@@ -50,27 +60,24 @@ def cleanup_file(file_path: Path) -> None:
         file_path.unlink(missing_ok=True)
 
     except OSError:
-        logger.exception("Failed to clean up uploaded file")
+        logger.exception(
+            "Failed to clean up uploaded file"
+        )
 
 
 @router.post("/upload", status_code=201)
 async def upload_document(
     file: UploadFile = File(...),
 ):
-    """Upload, validate, extract and register a document."""
+    """Upload, process and index a document."""
 
     metadata = await file_service.save_file(file)
     file_path = Path(metadata["file_path"])
 
     try:
-        sections = await run_in_threadpool(
-            document_service.extract_text,
+        processed_document = await run_in_threadpool(
+            ingestion_service.process_document,
             str(file_path),
-        )
-
-        total_characters = sum(
-            len(section["content"])
-            for section in sections
         )
 
     except ValueError as exc:
@@ -84,7 +91,7 @@ async def upload_document(
     except Exception as exc:
         cleanup_file(file_path)
 
-        logger.exception("Document extraction failed")
+        logger.exception("Document processing failed")
 
         raise HTTPException(
             status_code=500,
@@ -92,34 +99,40 @@ async def upload_document(
         ) from exc
 
     try:
-        document_id = await run_in_threadpool(
+        document_id, total_chunks = await run_in_threadpool(
             persist_document,
             metadata,
+            processed_document,
         )
 
     except Exception as exc:
         cleanup_file(file_path)
 
-        logger.exception("Document database registration failed")
+        logger.exception("Document indexing failed")
 
         raise HTTPException(
             status_code=500,
-            detail="Failed to register document.",
+            detail="Failed to index document.",
         ) from exc
 
     logger.info(
-        "Document registered successfully: %s",
+        "Document indexed successfully: %s, chunks: %d",
         document_id,
+        total_chunks,
     )
 
     return {
-        "message": "Document processed successfully",
+        "message": "Document indexed successfully",
         "document_id": document_id,
         "filename": metadata["filename"],
         "stored_filename": metadata["stored_filename"],
         "file_type": metadata["file_type"],
         "file_size": metadata["file_size"],
-        "status": "extracted",
-        "total_sections": len(sections),
-        "total_characters": total_characters,
+        "status": "indexed",
+        "total_sections": processed_document["total_sections"],
+        "total_chunks": total_chunks,
+        "total_characters": processed_document["total_characters"],
+        "embedding_dimensions": len(
+            processed_document["embeddings"][0]
+        ),
     }
